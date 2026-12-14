@@ -146,7 +146,8 @@
       const min = parseInt(el('pj-min-' + s).value, 10);
       const max = parseInt(el('pj-max-' + s).value, 10);
       cfg.ranges[g] = [Number.isFinite(min) ? min : DEFAULT_RANGES[g][0], Number.isFinite(max) ? max : DEFAULT_RANGES[g][1]];
-      const lines = el('pj-comments-' + s).value.split('\n').map((x) => x.trim()).filter(Boolean);
+      const raw = el('pj-comments-' + s).value;
+      const lines = String(raw || '').split('\n').map((x) => String(x).trim()).filter(Boolean);
       cfg.comments[g] = lines;
     }
     saveCfg();
@@ -162,9 +163,11 @@
     }
     min = Math.max(0, Math.min(100, min));
     max = Math.max(0, Math.min(100, max));
-    const custom = (cfg.comments[grade] || []).filter((s) => s && s.trim());
+    const stored = cfg.comments[grade];
+    const custom = (Array.isArray(stored) ? stored : typeof stored === 'string' ? stored.split('\n') : [])
+      .filter((s) => typeof s === 'string' && s.trim());
     const pool = custom.length ? custom : DEFAULT_COMMENTS[grade];
-    let comment = pick(pool).trim();
+    let comment = String(pick(pool)).trim();
     while (comment.length < 20) comment += ' 本课程的教学安排较为合理，本人有所收获。';
     if (comment.length > 500) comment = comment.slice(0, 500);
     return {
@@ -344,7 +347,8 @@
       const r = cfg.ranges[g] || DEFAULT_RANGES[g];
       el('pj-min-' + s).value = r[0];
       el('pj-max-' + s).value = r[1];
-      el('pj-comments-' + s).value = (cfg.comments[g] || []).join('\n');
+      const cs = cfg.comments[g];
+      el('pj-comments-' + s).value = Array.isArray(cs) ? cs.map(String).join('\n') : typeof cs === 'string' ? cs : '';
     }
 
     el('pj-toggle').addEventListener('click', () => {
