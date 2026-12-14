@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         评教助手
 // @namespace    https://example.com/pingjia-assistant
-// @version      1.0.0
+// @version      1.0.1
 // @description  在评教页面内配置老师评级，一键填充分数与通用评语
 // @author       pingjia-assistant
 // @match        https://jwxt.gzhu.edu.cn/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -13,6 +13,8 @@
 
 (function () {
   'use strict';
+  if (window.__pjAssistantLoaded) return;
+  window.__pjAssistantLoaded = true;
 
   // ---------- 常量 ----------
   const STORE_KEY = 'pingjia_assistant_config_v1';
@@ -102,6 +104,16 @@
     });
   }
 
+  // 页面载入或 jqGrid 重绘的瞬间列表可能为空，重试几次再判定
+  async function readRowsSafe() {
+    for (let i = 0; i < 5; i++) {
+      const rows = readRows();
+      if (rows.length) return rows;
+      await sleep(400);
+    }
+    return [];
+  }
+
   function renderRows() {
     const box = document.getElementById('pj-teachers');
     if (!box) return;
@@ -176,6 +188,7 @@
     setter.call(el, String(value));
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
   }
 
   function findButton(text) {
@@ -215,8 +228,10 @@
 
   async function runAll(mode) {
     syncConfigFromUI();
-    const rows = readRows().filter((r) => r.status === '未评');
-    if (!rows.length) { log('没有待评课程'); return; }
+    const allRows = await readRowsSafe();
+    log('读到 ' + allRows.length + ' 门，状态：' + (allRows.map((r) => r.status).join('/') || '无'));
+    const rows = allRows.filter((r) => /未/.test(r.status));
+    if (!rows.length) { log('没有待评课程（见上方状态）'); return; }
     const label = mode === 'submit' ? '提交' : '保存';
     if (mode === 'submit' && !confirm('即将提交 ' + rows.length + ' 门课程的评教，提交后无法修改。确定继续？')) {
       log('已取消提交');
@@ -232,6 +247,8 @@
         const plan = generate(r.name);
         form.inputs.forEach((el, i) => setNativeValue(el, plan.scores[i]));
         setNativeValue(form.area, plan.comment);
+        const written = [...form.inputs].map((el) => el.value).join('/');
+        log('  → 已写入分数 ' + written + '、评语 ' + plan.comment.length + ' 字');
         const btn = findButton(label);
         if (!btn) throw new Error('找不到「' + label + '」按钮');
         if (mode === 'submit') {
