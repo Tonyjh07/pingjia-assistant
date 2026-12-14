@@ -13,8 +13,9 @@
 
 (function () {
   'use strict';
-  if (window.__pjAssistantLoaded) return;
-  window.__pjAssistantLoaded = true;
+  const _guard = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+  if (_guard.__pjAssistantLoaded) return;
+  _guard.__pjAssistantLoaded = true;
 
   // ---------- 常量 ----------
   const STORE_KEY = 'pingjia_assistant_config_v1';
@@ -230,8 +231,13 @@
     syncConfigFromUI();
     const allRows = await readRowsSafe();
     log('读到 ' + allRows.length + ' 门，状态：' + (allRows.map((r) => r.status).join('/') || '无'));
-    const rows = allRows.filter((r) => /未/.test(r.status));
+    let rows = allRows.filter((r) => String(r.status || '').indexOf('未') >= 0);
+    if (!rows.length && allRows.length) {
+      log('状态匹配为空，改为处理全部 ' + allRows.length + ' 门');
+      rows = allRows.slice();
+    }
     if (!rows.length) { log('没有待评课程（见上方状态）'); return; }
+    log('待填 ' + rows.length + ' 门');
     const label = mode === 'submit' ? '提交' : '保存';
     if (mode === 'submit' && !confirm('即将提交 ' + rows.length + ' 门课程的评教，提交后无法修改。确定继续？')) {
       log('已取消提交');
