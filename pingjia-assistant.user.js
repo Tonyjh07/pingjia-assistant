@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         评教助手
 // @namespace    https://example.com/pingjia-assistant
-// @version      1.0.1
+// @version      1.0.2
 // @description  在评教页面内配置老师评级，一键填充分数与通用评语
 // @author       pingjia-assistant
 // @match        https://jwxt.gzhu.edu.cn/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -195,8 +195,51 @@
     el.dispatchEvent(new Event('blur', { bubbles: true }));
   }
 
-  function findButton(text) {
-    return [...document.querySelectorAll('button, input[type="button"], a')].find((e) => ((e.innerText || e.value || '') + '').trim() === text);
+  // 学校页面有两套保存/提交按钮，顶部 btn_bc/btn_tj 无事件，
+  // 真正生效的是评价区里的 btn_xspj_bc / btn_xspj_tj
+  function actionButton(mode) {
+    return document.getElementById(mode === 'submit' ? 'btn_xspj_tj' : 'btn_xspj_bc');
+  }
+
+  function closeDialog() {
+    const modal = document.getElementById('successModal');
+    if (!modal || modal.style.display === 'none') return false;
+    const btns = modal.querySelectorAll('button, a');
+    for (const b of btns) {
+      if (/确/.test((b.innerText || '') + '')) { fireClick(b); return true; }
+    }
+    // 兜底：直接隐藏
+    modal.style.display = 'none';
+    return true;
+  }
+
+  // 点按钮后等待学校返回的成功提示，确认成功再关掉它
+  async function clickAndConfirm(mode) {
+    closeDialog();
+    const btn = actionButton(mode);
+    if (!btn) throw new Error('找不到保存/提交按钮（btn_xspj_）');
+    const jq = (pageWin.jQuery && pageWin.jQuery(btn).trigger) ? pageWin.jQuery : null;
+    if (jq) { jq(btn).trigger('mouseover'); jq(btn).trigger('click'); }
+    else { btn.click(); }
+
+    for (let i = 0; i < 40; i++) {
+      const modal = document.getElementById('successModal');
+      const alertBox = document.querySelector('.jconfirm, .ui-dialog, .modal.in');
+      if (modal && modal.style.display !== 'none' && (modal.innerText || '').indexOf('成功') >= 0) {
+        const msg = (modal.innerText || '').replace(/\s+/g, ' ').trim();
+        closeDialog();
+        return { ok: true, msg };
+      }
+      // 校验失败的提示（如评语字数、分数区间、反注入提示）
+      const errText = (document.body.innerText || '');
+      if (errText.indexOf('请勿使用类似脚本') >= 0 || errText.indexOf('请填写评价信息') >= 0 || errText.indexOf('字数不足') >= 0) {
+        closeDialog();
+        throw new Error('页面校验未通过：' + errText.slice(errText.indexOf('请勿') >= 0 ? errText.indexOf('请勿') : 0, 60));
+      }
+      await sleep(200);
+      if (alertBox && i > 3) break;
+    }
+    return { ok: false };
   }
 
   async function ensureEntered() {
@@ -258,14 +301,13 @@
         setNativeValue(form.area, plan.comment);
         const written = [...form.inputs].map((el) => el.value).join('/');
         log('  → 已写入分数 ' + written + '、评语 ' + plan.comment.length + ' 字');
-        const btn = findButton(label);
-        if (!btn) throw new Error('找不到「' + label + '」按钮');
-        if (mode === 'submit') {
-          const origin = pageWin.confirm;
-          pageWin.confirm = () => true;
-          try { fireClick(btn); } finally { pageWin.confirm = origin; }
-        } else {
-          fireClick(btn);
+        const origin = pageWin.confirm;
+        pageWin.confirm = () => true;
+        let result;
+        try { result = await clickAndConfirm(mode); }
+        finally { pageWin.confirm = origin; }
+        if (!result.ok) {
+          throw new Error(label + '未生效（未收到成功提示，可能被页面校验拦截）');
         }
         done += 1;
         log('✅ ' + r.name + ' · ' + r.course + ' 已' + label + '（' + plan.grade + ' ' + plan.scores.join('/') + '）');
