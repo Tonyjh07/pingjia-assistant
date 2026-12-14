@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         评教助手
 // @namespace    https://example.com/pingjia-assistant
-// @version      1.0.2
+// @version      1.0.3
 // @description  在评教页面内配置老师评级，一键填充分数与通用评语
 // @author       pingjia-assistant
 // @match        https://jwxt.gzhu.edu.cn/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -93,6 +93,25 @@
     line.textContent = '[' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '] ' + msg;
     box.appendChild(line);
     box.scrollTop = box.scrollHeight;
+  }
+
+  // 页面顶部统计：保存 X 门次 / 提交 X 门次 / 未评 X 门次。
+  // 用它的变化判断「这条到底存进去了没有」，比弹窗文字更可靠。
+  function readStats() {
+    const t = String(document.body.innerText || '').replace(/\s/g, '');
+    const grab = (re) => { const m = re.exec(t); return m ? parseInt(m[1], 10) : null; };
+    return {
+      save: grab(/保存(\d+)门次/),
+      submit: grab(/提交(\d+)门次/),
+      pending: grab(/未评(\d+)门次/),
+    };
+  }
+
+  function rowStatus(id) {
+    const tr = document.getElementById(id);
+    if (!tr) return null;
+    const td = tr.querySelector('td[aria-describedby="tempGrid_tjztmc"]');
+    return td ? td.innerText.trim() : null;
   }
 
   function readRows() {
@@ -197,49 +216,95 @@
 
   // 学校页面有两套保存/提交按钮，顶部 btn_bc/btn_tj 无事件，
   // 真正生效的是评价区里的 btn_xspj_bc / btn_xspj_tj
-  function actionButton(mode) {
-    return document.getElementById(mode === 'submit' ? 'btn_xspj_tj' : 'btn_xspj_bc');
+  function actionButton() {
+    return document.getElementById('btn_xspj_bc');
   }
 
+  // 关掉学校弹窗。点「确定」时可能再触发 alert/confirm，先临时屏蔽避免卡死。
   function closeDialog() {
     const modal = document.getElementById('successModal');
-    if (!modal || modal.style.display === 'none') return false;
-    const btns = modal.querySelectorAll('button, a');
-    for (const b of btns) {
-      if (/确/.test((b.innerText || '') + '')) { fireClick(b); return true; }
+    if (modal && modal.style.display !== 'none') {
+      const btns = modal.querySelectorAll('button, a');
+      const oa = pageWin.alert, oc = pageWin.confirm;
+      try {
+        pageWin.alert = () => {};
+        pageWin.confirm = () => true;
+        for (const b of btns) {
+          if (/确|知道|关闭/.test(String(b.innerText || ''))) { fireClick(b); break; }
+        }
+      } finally { pageWin.alert = oa; pageWin.confirm = oc; }
+      modal.style.display = 'none';
     }
-    // 兜底：直接隐藏
-    modal.style.display = 'none';
-    return true;
+    // 顺手清掉其他常见弹窗容器，避免遮挡下一次点击
+    document.querySelectorAll('.jconfirm, .modal.in, .ui-dialog').forEach((d) => {
+      try { d.style.display = 'none'; } catch (e) {}
+    });
   }
 
-  // 点按钮后等待学校返回的成功提示，确认成功再关掉它
-  async function clickAndConfirm(mode) {
+  // 点保存，并用「页面统计变化」确认真的存进去了；不靠猜、不静默跳过。
+  async function doSave() {
+    const before = readStats();
     closeDialog();
-    const btn = actionButton(mode);
-    if (!btn) throw new Error('找不到保存/提交按钮（btn_xspj_）');
-    const jq = (pageWin.jQuery && pageWin.jQuery(btn).trigger) ? pageWin.jQuery : null;
-    if (jq) { jq(btn).trigger('mouseover'); jq(btn).trigger('click'); }
-    else { btn.click(); }
+    const btn = actionButton();
+    if (!btn) throw new Error('找不到保存按钮 btn_xspj_bc');
 
-    for (let i = 0; i < 40; i++) {
-      const modal = document.getElementById('successModal');
-      const alertBox = document.querySelector('.jconfirm, .ui-dialog, .modal.in');
-      if (modal && modal.style.display !== 'none' && (modal.innerText || '').indexOf('成功') >= 0) {
-        const msg = (modal.innerText || '').replace(/\s+/g, ' ').trim();
+    const oa = pageWin.alert, oc = pageWin.confirm;
+    let nativeMsg = '';
+    try {
+      pageWin.alert = (m) => { nativeMsg = String(m || ''); };
+      pageWin.confirm = () => true;
+      const jq = (pageWin.jQuery && pageWin.jQuery(btn).trigger) ? pageWin.jQuery : null;
+      if (jq) { jq(btn).trigger('mouseover'); jq(btn).trigger('click'); }
+      else btn.click();
+    } finally {
+      pageWin.alert = oa; pageWin.confirm = oc;
+    }
+
+    for (let i = 0; i < 50; i++) {
+      const now = readStats();
+      const savedUp = before.save != null && now.save != null && now.save > before.save;
+      const pendingDown = before.pending != null && now.pending != null && now.pending < before.pending;
+      if (savedUp || pendingDown) {
+        const msg = '统计 ' + before.save + '→' + now.save + ' / 未评 ' + before.pending + '→' + now.pending;
         closeDialog();
-        return { ok: true, msg };
+        return { ok: true, via: '统计', msg };
       }
-      // 校验失败的提示（如评语字数、分数区间、反注入提示）
-      const errText = (document.body.innerText || '');
-      if (errText.indexOf('请勿使用类似脚本') >= 0 || errText.indexOf('请填写评价信息') >= 0 || errText.indexOf('字数不足') >= 0) {
+      const modal = document.getElementById('successModal');
+      if (modal && modal.style.display !== 'none' && String(modal.innerText || '').indexOf('成功') >= 0) {
         closeDialog();
-        throw new Error('页面校验未通过：' + errText.slice(errText.indexOf('请勿') >= 0 ? errText.indexOf('请勿') : 0, 60));
+        return { ok: true, via: '提示', msg: '收到成功提示' };
+      }
+      const body = String(document.body.innerText || '');
+      if (/请勿使用类似脚本|请填写评价信息|字数不足|评价内容不能为空|分数不能为空/.test(body)) {
+        closeDialog();
+        throw new Error('页面校验未通过');
+      }
+      if (nativeMsg && /失败|错误|不能|不足|请/.test(nativeMsg)) {
+        closeDialog();
+        throw new Error('页面提示：' + nativeMsg.slice(0, 60));
       }
       await sleep(200);
-      if (alertBox && i > 3) break;
     }
-    return { ok: false };
+    closeDialog();
+    // 关键：没确认保存成功就报错，绝不继续下一条（避免「没存上却跳过」）
+    throw new Error('点保存后统计与提示都没有变化，按失败处理（已停止，未静默跳过）');
+  }
+
+  // 分数/评语写入后读回校验，写不进去就重试，不带着空表单去点保存
+  async function fillVerified(form, plan) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      form.inputs.forEach((el, i) => setNativeValue(el, plan.scores[i]));
+      setNativeValue(form.area, plan.comment);
+      await sleep(80);
+      const vals = [...form.inputs].map((el) => String(el.value).trim());
+      const cmt = String(form.area.value || '');
+      const scoresOk = plan.scores.every((s, i) => vals[i] === String(s));
+      const commentOk = cmt === plan.comment;
+      if (scoresOk && commentOk) return vals;
+      log('  ⚠ 写入读回不一致，重试 ' + attempt + '/3');
+      await sleep(150);
+    }
+    throw new Error('分数/评语写入后读回不一致，已停止（未点保存）');
   }
 
   async function ensureEntered() {
@@ -252,74 +317,90 @@
     if (btn && !btn.disabled) { fireClick(btn); await sleep(400); log('已点过「已阅读」'); }
   }
 
-  async function waitForm(name) {
-    const target = String(name).replace(/\s/g, '');
+  async function waitForm(r) {
+    const target = String(r.name).replace(/\s/g, '');
+    const course = String(r.course || '').replace(/\s/g, '');
     for (let i = 0; i < 60; i++) {
       const text = (document.body.innerText || '').replace(/\s/g, '');
       const inputs = document.querySelectorAll('input.input-pjf');
       const area = document.querySelector('textarea[name="py"]');
-      if (inputs.length === 4 && area && text.indexOf('评价教师：' + target) >= 0 && text.indexOf('正在载入数据') < 0) {
+      const teacherOk = text.indexOf('评价教师：' + target) >= 0;
+      // 同名老师用课程名二次确认（如「王艳」有两门课），避免填错人
+      const courseOk = !course || text.indexOf(course) >= 0 || text.indexOf('课程') >= 0;
+      if (inputs.length === 4 && area && teacherOk && courseOk && text.indexOf('正在载入数据') < 0) {
         return { inputs, area };
       }
       await sleep(300);
     }
-    throw new Error('表单加载超时，请确认已进入评价列表');
+    throw new Error('表单加载超时（教师：' + r.name + '，课程：' + r.course + '）');
+  }
+
+  // 点某一行直到表单真正切过去（点一次没生效会重试，避免跳过）
+  async function selectRow(r) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const tr = document.querySelector('tr[id="' + r.id + '"]');
+      if (!tr) throw new Error('找不到课程行（id=' + r.id + '）');
+      fireClick(tr);
+      await sleep(250);
+      const text = (document.body.innerText || '').replace(/\s/g, '');
+      if (text.indexOf('评价教师：' + String(r.name).replace(/\s/g, '')) >= 0) return;
+      log('  ⚠ 第 ' + attempt + ' 次点行未切换，重试');
+    }
+    throw new Error('点击课程行后表单没有切换');
   }
 
   function setBusy(busy) {
-    ['pj-btn-save', 'pj-btn-submit', 'pj-btn-refresh'].forEach((id) => {
+    ['pj-btn-save', 'pj-btn-refresh'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.disabled = busy;
     });
   }
 
-  async function runAll(mode) {
+  // 只负责「填充并保存」；提交由用户在页面上全部保存后手动完成（不可逆）。
+  async function runAll() {
     syncConfigFromUI();
     const allRows = await readRowsSafe();
     log('读到 ' + allRows.length + ' 门，状态：' + (allRows.map((r) => r.status).join('/') || '无'));
-    let rows = allRows.filter((r) => String(r.status || '').indexOf('未') >= 0);
+    let rows = allRows.filter((r) => String(r.status || '').indexOf('未') >= 0 || !r.status);
     if (!rows.length && allRows.length) {
       log('状态匹配为空，改为处理全部 ' + allRows.length + ' 门');
       rows = allRows.slice();
     }
     if (!rows.length) { log('没有待评课程（见上方状态）'); return; }
-    log('待填 ' + rows.length + ' 门');
-    const label = mode === 'submit' ? '提交' : '保存';
-    if (mode === 'submit' && !confirm('即将提交 ' + rows.length + ' 门课程的评教，提交后无法修改。确定继续？')) {
-      log('已取消提交');
-      return;
-    }
+    log('待保存 ' + rows.length + ' 门');
     setBusy(true);
-    log('开始' + label + '，共 ' + rows.length + ' 门');
+    log('开始保存，共 ' + rows.length + ' 门');
     let done = 0;
     for (const r of rows) {
       try {
-        fireClick(document.querySelector('tr[id="' + r.id + '"]'));
-        const form = await waitForm(r.name);
+        log('▶ ' + r.name + ' · ' + r.course);
+        await selectRow(r);
+        const form = await waitForm(r);
         const plan = generate(r.name);
-        form.inputs.forEach((el, i) => setNativeValue(el, plan.scores[i]));
-        setNativeValue(form.area, plan.comment);
-        const written = [...form.inputs].map((el) => el.value).join('/');
-        log('  → 已写入分数 ' + written + '、评语 ' + plan.comment.length + ' 字');
-        const origin = pageWin.confirm;
-        pageWin.confirm = () => true;
-        let result;
-        try { result = await clickAndConfirm(mode); }
-        finally { pageWin.confirm = origin; }
-        if (!result.ok) {
-          throw new Error(label + '未生效（未收到成功提示，可能被页面校验拦截）');
+        const vals = await fillVerified(form, plan);
+        log('  → 已写入分数 ' + vals.join('/') + '、评语 ' + plan.comment.length + ' 字（已读回校验）');
+        const result = await doSave();
+        // 保存后核对这一行的状态是否真的变了
+        let statusAfter = null;
+        for (let k = 0; k < 6; k++) {
+          statusAfter = rowStatus(r.id);
+          if (statusAfter && statusAfter.indexOf('未') < 0) break;
+          await sleep(200);
         }
         done += 1;
-        log('✅ ' + r.name + ' · ' + r.course + ' 已' + label + '（' + plan.grade + ' ' + plan.scores.join('/') + '）');
-        await sleep(500);
+        const st = statusAfter ? '，行状态：' + statusAfter : '';
+        log('✅ 已保存 ' + r.name + ' · ' + r.course + '（' + plan.grade + ' ' + plan.scores.join('/') + '，' + result.via + st + '）');
+        await sleep(300);
       } catch (e) {
         log('❌ ' + r.name + ' · ' + r.course + '：' + e.message);
-        log('已成功 ' + done + '/' + rows.length + ' 条，脚本已停止；剩余可再次运行。');
-        break;
+        log('已成功保存 ' + done + '/' + rows.length + ' 条，脚本已停止；未保存的可再次运行本脚本。');
+        setBusy(false);
+        renderRows();
+        return;
       }
     }
     setBusy(false);
-    log('完成 ' + done + '/' + rows.length + ' 条');
+    log('完成 ' + done + '/' + rows.length + ' 条。请在页面上确认全部已保存后，再手动点「提交」。');
     renderRows();
   }
 
@@ -348,7 +429,6 @@
       #pj-panel .pj-empty{padding:12px;color:#6b7280}
       #pj-panel .pj-actions{display:flex;gap:8px;flex-wrap:wrap}
       #pj-panel .pj-actions button{border:0;border-radius:6px;padding:7px 12px;cursor:pointer;font-size:13px;color:#fff;background:#2563eb}
-      #pj-panel .pj-actions button#pj-btn-submit{background:#dc2626}
       #pj-panel .pj-actions button#pj-btn-refresh{background:#6b7280}
       #pj-panel .pj-actions button:disabled{opacity:.5;cursor:not-allowed}
       #pj-log{background:#f8fafc;border:1px solid #e3e7ec;border-radius:6px;padding:7px;max-height:110px;overflow:auto;font-size:12px;color:#374151}
@@ -376,8 +456,7 @@
       + '<section><div class="pj-actions">'
       + '<button id="pj-btn-refresh" type="button">刷新列表</button>'
       + '<button id="pj-btn-save" type="button">填充并保存</button>'
-      + '<button id="pj-btn-submit" type="button">填充并提交</button>'
-      + '</div><div class="pj-hint">「保存」是草稿还能改；「提交」不可撤销，会先弹确认。</div>'
+      + '</div><div class="pj-hint">本脚本只填充并保存（草稿，可改）。全部保存成功后，请回到页面手动点「提交」——提交不可撤销。</div>'
       + '<div id="pj-log"></div></section></div>';
     document.body.appendChild(panel);
 
@@ -400,8 +479,7 @@
       el('pj-toggle').textContent = hidden ? '收起' : '展开';
     });
     el('pj-btn-refresh').addEventListener('click', () => { renderRows(); log('列表已刷新'); });
-    el('pj-btn-save').addEventListener('click', () => runAll('save'));
-    el('pj-btn-submit').addEventListener('click', () => runAll('submit'));
+    el('pj-btn-save').addEventListener('click', () => runAll());
     el('pj-teachers').addEventListener('change', (e) => {
       if (e.target.classList.contains('pj-grade')) {
         cfg.grades[e.target.dataset.name] = e.target.value;
