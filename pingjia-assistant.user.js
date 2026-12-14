@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         评教助手
 // @namespace    https://example.com/pingjia-assistant
-// @version      1.0.3
+// @version      1.0.4
 // @description  在评教页面内配置老师评级，一键填充分数与通用评语
 // @author       pingjia-assistant
 // @match        https://jwxt.gzhu.edu.cn/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -19,6 +19,7 @@
 
   // ---------- 常量 ----------
   const STORE_KEY = 'pingjia_assistant_config_v1';
+  const SAVED_KEY = 'pingjia_assistant_saved_v1';
   const GRADES = ['优', '良', '中'];
   const SUFFIX = { 优: 'you', 良: 'liang', 中: 'zhong' };
   const DEFAULT_RANGES = { 优: [90, 95], 良: [80, 89], 中: [70, 79] };
@@ -65,6 +66,7 @@
     return Object.assign({
       defaultGrade: '优',
       autoRead: true,
+      overwrite: false,
       ranges: clone(DEFAULT_RANGES),
       comments: clone(DEFAULT_COMMENTS),
       grades: {},
@@ -77,7 +79,24 @@
     try { localStorage.setItem(STORE_KEY, s); } catch (e) {}
   }
 
+  // 已保存过的课程记录（按 教师|课程 作键），用于默认跳过、避免重复填
+  function loadSaved() {
+    let s = {};
+    try { s = JSON.parse(GM_getValue(SAVED_KEY, '{}')) || {}; } catch (e) {}
+    if (!Object.keys(s).length) {
+      try { s = JSON.parse(localStorage.getItem(SAVED_KEY) || '{}') || {}; } catch (e) {}
+    }
+    return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+  }
+  function saveSavedMap() {
+    const s = JSON.stringify(saved);
+    try { GM_setValue(SAVED_KEY, s); } catch (e) {}
+    try { localStorage.setItem(SAVED_KEY, s); } catch (e) {}
+  }
+  function courseKey(r) { return String(r.name || '') + '|' + String(r.course || ''); }
+
   const cfg = loadCfg();
+  const saved = loadSaved();
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -160,6 +179,7 @@
     const el = (id) => document.getElementById(id);
     cfg.defaultGrade = el('pj-default-grade').value;
     cfg.autoRead = el('pj-auto-read').checked;
+    cfg.overwrite = el('pj-overwrite').checked;
     for (const g of GRADES) {
       const s = SUFFIX[g];
       const min = parseInt(el('pj-min-' + s).value, 10);
@@ -290,6 +310,13 @@
     throw new Error('点保存后统计与提示都没有变化，按失败处理（已停止，未静默跳过）');
   }
 
+  // 表单里是否已有分数/评语。用于兜底识别「已填过」的行（保存草稿后状态可能仍是未评）。
+  function formHasContent(form) {
+    const hasScore = [...form.inputs].some((el) => String(el.value || '').trim() !== '');
+    const hasComment = String(form.area.value || '').trim().length > 0;
+    return hasScore || hasComment;
+  }
+
   // 分数/评语写入后读回校验，写不进去就重试，不带着空表单去点保存
   async function fillVerified(form, plan) {
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -360,13 +387,29 @@
   async function runAll() {
     syncConfigFromUI();
     const allRows = await readRowsSafe();
+    const overwrite = !!cfg.overwrite;
+    let skipped = 0;
     log('读到 ' + allRows.length + ' 门，状态：' + (allRows.map((r) => r.status).join('/') || '无'));
-    let rows = allRows.filter((r) => String(r.status || '').indexOf('未') >= 0 || !r.status);
-    if (!rows.length && allRows.length) {
-      log('状态匹配为空，改为处理全部 ' + allRows.length + ' 门');
-      rows = allRows.slice();
+
+    // 默认只处理状态为「未评」的；已评/已保存/Unknown 一律跳过，不再兜底全处理。
+    let rows = allRows.filter((r) => {
+      const s = String(r.status || '').trim();
+      return s === '未评' || s.indexOf('未评') >= 0;
+    });
+    const statusSkipped = allRows.length - rows.length;
+    if (statusSkipped) log('状态非「未评」，跳过 ' + statusSkipped + ' 门');
+    if (!overwrite) {
+      const before = rows.length;
+      rows = rows.filter((r) => !saved[courseKey(r)]);
+      skipped = before - rows.length;
+      if (skipped) log('跳过 ' + skipped + ' 门已保存过的（想重填请勾选「覆盖已保存」）');
+    } else {
+      log('已勾选「覆盖已保存」：本次不跳过记录');
     }
-    if (!rows.length) { log('没有待评课程（见上方状态）'); return; }
+    if (!rows.length) {
+      log(overwrite ? '没有可处理的课程' : '没有待评课程（只处理状态为「未评」的；要重填已保存的请勾选「覆盖已保存」）');
+      return;
+    }
     log('待保存 ' + rows.length + ' 门');
     setBusy(true);
     log('开始保存，共 ' + rows.length + ' 门');
@@ -376,6 +419,12 @@
         log('▶ ' + r.name + ' · ' + r.course);
         await selectRow(r);
         const form = await waitForm(r);
+        // 页面可能回填了草稿：默认遇到已有内容就跳过，只有显式覆盖才重填
+        if (!overwrite && formHasContent(form)) {
+          log('⏭ 跳过 ' + r.name + ' · ' + r.course + '：表单已有分数/评语（疑似已保存）。要重填请勾选「覆盖已保存」');
+          skipped += 1;
+          continue;
+        }
         const plan = generate(r.name);
         const vals = await fillVerified(form, plan);
         log('  → 已写入分数 ' + vals.join('/') + '、评语 ' + plan.comment.length + ' 字（已读回校验）');
@@ -388,19 +437,21 @@
           await sleep(200);
         }
         done += 1;
+        saved[courseKey(r)] = new Date().toISOString();
+        saveSavedMap();
         const st = statusAfter ? '，行状态：' + statusAfter : '';
         log('✅ 已保存 ' + r.name + ' · ' + r.course + '（' + plan.grade + ' ' + plan.scores.join('/') + '，' + result.via + st + '）');
         await sleep(300);
       } catch (e) {
         log('❌ ' + r.name + ' · ' + r.course + '：' + e.message);
-        log('已成功保存 ' + done + '/' + rows.length + ' 条，脚本已停止；未保存的可再次运行本脚本。');
+        log('已成功保存 ' + done + ' 条、跳过 ' + skipped + ' 条，脚本已停止；未保存的可再次运行本脚本。');
         setBusy(false);
         renderRows();
         return;
       }
     }
     setBusy(false);
-    log('完成 ' + done + '/' + rows.length + ' 条。请在页面上确认全部已保存后，再手动点「提交」。');
+    log('完成：已保存 ' + done + ' 条、跳过 ' + skipped + ' 条。请在页面上确认全部已保存后，再手动点「提交」。');
     renderRows();
   }
 
@@ -442,7 +493,8 @@
       + '<div id="pj-body">'
       + '<section><label>默认评级 <select id="pj-default-grade"><option value="优">优</option><option value="良">良</option><option value="中">中</option></select></label>'
       + '<label><input type="checkbox" id="pj-auto-read"> 自动过「已阅读」</label>'
-      + '<div class="pj-hint">下面列表可单独改某位老师的评级；没改的用默认评级。</div></section>'
+      + '<label><input type="checkbox" id="pj-overwrite"> 覆盖已保存</label>'
+      + '<div class="pj-hint">默认只填「未评」且没保存过的；勾选「覆盖已保存」才会重填已保存的。下面列表可单独改某位老师的评级；没改的用默认评级。</div></section>'
       + '<section><div><strong>分数区间</strong></div><div class="pj-hint">'
       + '优 <input type="number" id="pj-min-you" min="0" max="100"> — <input type="number" id="pj-max-you" min="0" max="100"> &nbsp;'
       + '良 <input type="number" id="pj-min-liang" min="0" max="100"> — <input type="number" id="pj-max-liang" min="0" max="100"> &nbsp;'
@@ -456,6 +508,7 @@
       + '<section><div class="pj-actions">'
       + '<button id="pj-btn-refresh" type="button">刷新列表</button>'
       + '<button id="pj-btn-save" type="button">填充并保存</button>'
+      + '<button id="pj-btn-clear" type="button">清除保存记录</button>'
       + '</div><div class="pj-hint">本脚本只填充并保存（草稿，可改）。全部保存成功后，请回到页面手动点「提交」——提交不可撤销。</div>'
       + '<div id="pj-log"></div></section></div>';
     document.body.appendChild(panel);
@@ -463,6 +516,7 @@
     const el = (id) => document.getElementById(id);
     el('pj-default-grade').value = cfg.defaultGrade;
     el('pj-auto-read').checked = !!cfg.autoRead;
+    el('pj-overwrite').checked = !!cfg.overwrite;
     for (const g of GRADES) {
       const s = SUFFIX[g];
       const r = cfg.ranges[g] || DEFAULT_RANGES[g];
@@ -480,6 +534,11 @@
     });
     el('pj-btn-refresh').addEventListener('click', () => { renderRows(); log('列表已刷新'); });
     el('pj-btn-save').addEventListener('click', () => runAll());
+    el('pj-btn-clear').addEventListener('click', () => {
+      Object.keys(saved).forEach((k) => delete saved[k]);
+      saveSavedMap();
+      log('已清除保存记录，下次运行会重新填所有「未评」课程');
+    });
     el('pj-teachers').addEventListener('change', (e) => {
       if (e.target.classList.contains('pj-grade')) {
         cfg.grades[e.target.dataset.name] = e.target.value;
@@ -487,7 +546,7 @@
         log(e.target.dataset.name + ' → ' + e.target.value + '（设置已保存）');
       }
     });
-    [el('pj-default-grade'), el('pj-auto-read')].forEach((node) => node.addEventListener('change', syncConfigFromUI));
+    [el('pj-default-grade'), el('pj-auto-read'), el('pj-overwrite')].forEach((node) => node.addEventListener('change', syncConfigFromUI));
     for (const g of GRADES) {
       const s = SUFFIX[g];
       ['pj-min-' + s, 'pj-max-' + s, 'pj-comments-' + s].forEach((id) => el(id).addEventListener('change', syncConfigFromUI));
