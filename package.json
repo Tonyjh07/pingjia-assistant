@@ -1,0 +1,10 @@
+{
+  "name": "pingjia-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "preview": "node src/cli.mjs preview",
+    "run": "node src/cli.mjs run"
+  }
+}
